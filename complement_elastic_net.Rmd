@@ -1,0 +1,631 @@
+---
+title: "Elastic net analysis of complement and stroke outcome"
+output:
+  html_document:
+    toc: TRUE
+    toc_float: FALSE
+    df_print: paged
+editor_options:
+  chunk_output_type: console
+---
+
+  <style type="text/css">
+  .main-container {
+    max-width: 1400px;
+    margin-left: 5px;
+    margin-right: auto;
+  }
+.toc-content {
+  max-width: 1400px;
+  margin-left: 5px;
+  margin-right: auto;
+}
+
+div {
+
+  margin-left: 20px;
+}
+
+hr.new1 {
+  border-top: 1px solid #84a8e0;
+}
+
+</style>
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, dpi = 150)
+```
+
+# Results {.tabset}
+
+## Overview {.tabset}
+
+### Goal
+
+Elastic net analysis of the plasma cohort (n = 66). This one script reads the raw data and writes Fig. 7B, Fig. 7C, fig. S16A to C, Table S2, and the cross validated AUC.
+
+### Inputs
+
+* `data/clinical_main.xlsx`, sheet `main`. Clinical variables and both outcomes, one row per patient.
+* `data/complements.xlsx`. Plasma complement measurements, one row per patient.
+
+### Outputs
+
+* `out/elastic_net_results.xlsx`. Every table. The `Index` sheet maps each sheet to the manuscript.
+* `out/elastic_net_panels.pdf`. All panels in one file.
+* `out/panels/`. The same panels, one PDF each.
+
+### Settings
+
+```{r config}
+CFG <- list(
+  data_dir       = "data",
+  out_dir        = "out",
+  seed           = 123,
+  n_folds        = 5,
+  alpha_grid     = seq(0, 1, by = 0.1),  # 0 = ridge, 1 = lasso
+  nested_repeats = 20,
+  nested_seed    = 1000,
+  redo_nested    = 0,                    # 1 = rerun nested cross validation (about 10 min)
+  base_size      = 11
+)
+dir.create(file.path(CFG$out_dir, "panels"), showWarnings = FALSE, recursive = TRUE)
+```
+
+```{r libraries}
+library(openxlsx)
+library(glmnet)
+library(pROC)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(ggsci)
+library(patchwork)
+```
+
+## Data {.tabset}
+
+### Load
+
+```{r load}
+clin <- read.xlsx(file.path(CFG$data_dir, "clinical_main.xlsx"), sheet = "main")
+comp <- read.xlsx(file.path(CFG$data_dir, "complements.xlsx"))
+
+# same patients, same order
+stopifnot(identical(clin$BAC_ID, comp$SampleID))
+nrow(clin)
+```
+
+### Outcomes
+
+Good outcome: mRS at discharge of 3 or less, or post ASPECTS above 5.
+
+Patients with no recorded mRS at discharge are left out of the mRS models only.
+
+```{r outcomes}
+outcomes <- list(
+  mRS_discharge = factor(ifelse(as.numeric(clin$mRS_discharge) <= 3, "Good", "Bad"), levels = c("Good", "Bad")),
+  Post_ASPECTS  = factor(ifelse(as.numeric(clin$Post_ASPECTS)  >  5, "Good", "Bad"), levels = c("Good", "Bad"))
+)
+
+outcome_counts <- bind_rows(lapply(names(outcomes), function(oc) {
+  y <- outcomes[[oc]]
+  data.frame(Outcome = oc, n = sum(!is.na(y)), Good = sum(y == "Good", na.rm = TRUE),
+             Poor = sum(y == "Bad", na.rm = TRUE), Not_recorded = sum(is.na(y)))
+}))
+outcome_counts
+```
+
+### Transformations
+
+Skewed variables were transformed before modeling. Coefficients are per one unit of the transformed variable.
+
+```{r transformations}
+cube_root <- function(x) sign(x) * abs(x)^(1/3)
+
+transform_by <- list(
+  Ba = log2, Bb = log2, C5a = log2,
+  C3a = sqrt,
+  C4a = cube_root,
+  C3L = identity, FactorH = identity, FactorI = identity, `SC5b-9` = identity
+)
+
+transform_tab <- data.frame(
+  Variable  = c("Ba", "Bb", "C5a", "C3a", "C4a", "C3L", "FactorH", "FactorI", "SC5b-9",
+                "POC_Glucose", "A1c", "Age_at_stroke"),
+  Transform = c("log2", "log2", "log2", "square root", "cube root", "none", "none", "none", "none",
+                "log2", "log2", "log2")
+)
+transform_tab
+```
+
+### Covariates
+
+Clinical variables in the baseline model. Variables with missing values, or with any level at or below 10%, were excluded. One missing R_MCA value was set to 0.
+
+```{r covariates}
+clin$R_MCA[is.na(clin$R_MCA)] <- 0
+
+covariates <- data.frame(
+  POC_Glucose        = log2(clin$POC_Glucose),
+  Pre_ASPECTS        = as.numeric(clin$Pre_ASPECTS),
+  Age_at_stroke      = log2(clin$Age_at_stroke),
+  Sex                = factor(clin$Sex, levels = c("F", "M")),
+  BMI                = as.numeric(clin$BMI),
+  HTN                = factor(clin$HTN),
+  HLD                = factor(clin$HLD),
+  DMII               = factor(clin$DMII),
+  Previous_Stroke    = factor(clin$Previous_Stroke),
+  A_fib              = factor(clin$A_fib),
+  Depression.Anxiety = factor(clin$`Depression/Anxiety`),
+  A1c                = log2(clin$A1c),
+  tPA_TNK            = factor(clin$tPA_TNK),
+  # severe = NIHSS above 15
+  NIHSS_admit        = factor(ifelse(clin$NIHSS_admit <= 15, "Not_severe", "Severe"),
+                              levels = c("Not_severe", "Severe")),
+  # MCA occlusion: 00 = neither, 01 = left, 10 = right
+  RL_MCA             = factor(paste0(clin$R_MCA, clin$L_MCA))
+)
+
+# no missing values, no level at or below 10%
+stopifnot(complete.cases(covariates))
+smallest_level <- sapply(Filter(is.factor, covariates), function(x) min(table(x)) / length(x))
+stopifnot(smallest_level > 0.10)
+
+# same 10% check within the patients used for each outcome
+for (oc in names(outcomes)) {
+  use <- !is.na(outcomes[[oc]])
+  stopifnot(sapply(Filter(is.factor, covariates), function(x) min(table(x[use])) / sum(use)) > 0.10)
+}
+
+clinical_terms <- colnames(model.matrix(~ ., data = covariates))[-1]
+clinical_terms
+```
+
+## Cohort tables {.tabset}
+
+Cohort and complement summaries. Not used by the models.
+
+```{r table-functions}
+# mean ± SD, or count (%) of the full cohort
+describe <- function(label, x, level = NULL, digits = 2) {
+  if (is.null(level)) {
+    m <- mean(x, na.rm = TRUE)
+    sdev <- sd(x, na.rm = TRUE)
+    data.frame(Variable = label, Value = sprintf(paste0("%.", digits, "f ± %.", digits, "f"), m, sdev),
+               n = sum(!is.na(x)), Mean = m, SD = sdev, Count = NA_real_, Percent = NA_real_)
+  } else {
+    k <- sum(x == level, na.rm = TRUE)
+    data.frame(Variable = label, Value = sprintf("%d (%.2f%%)", k, 100 * k / length(x)),
+               n = length(x), Mean = NA_real_, SD = NA_real_, Count = k, Percent = 100 * k / length(x))
+  }
+}
+```
+
+### Figure 7B
+
+```{r fig7b}
+fig7b <- bind_rows(
+  describe("Age (years)",                clin$Age_at_stroke),
+  describe("Male",                       clin$Sex, "M"),
+  describe("BMI",                        clin$BMI),
+  describe("Admission Glucose (mg/dL)",  clin$POC_Glucose),
+  describe("HbA1c",                      clin$A1c),
+  describe("Hypertension",               clin$HTN, 1),
+  describe("Hyperlipidemia",             clin$HLD, 1),
+  describe("Type II Diabetes",           clin$DMII, 1),
+  describe("Atrial Fibrillation",        clin$A_fib, 1),
+  describe("NIHSS at Admission",         clin$NIHSS_admit),
+  describe("Infarct Time (min)",         clin$Infarct_time, digits = 1),
+  describe("Pre-ASPECTS Score",          clin$Pre_ASPECTS),
+  describe("tPA/TNK Administration",     clin$tPA_TNK, 1)
+)
+fig7b[, c("Variable", "Value", "n")]
+```
+
+### Figure S16A
+
+Smoking status: 0 = never, 1 = former, 2 = current.
+
+```{r figs16a}
+figs16a <- bind_rows(
+  describe("Previous Stroke",                 clin$Previous_Stroke, 1),
+  describe("Previous MI",                     clin$Previous_MI, 1),
+  describe("Cancer",                          clin$Cancer, 1),
+  describe("Dementia",                        clin$Dementia, 1),
+  describe("Depression/Anxiety",              clin$`Depression/Anxiety`, 1),
+  describe("CTA Score",                       clin$CTA_score),
+  describe("Vascular Occlusion - L ICA",      clin$L_ICA, 1),
+  describe("Vascular Occlusion - R ICA",      clin$R_ICA, 1),
+  describe("Vascular Occlusion - L MCA",      clin$L_MCA, 1),
+  describe("Vascular Occlusion - R MCA",      clin$R_MCA, 1),
+  describe("Vascular Occlusion - Basilar",    clin$Basilar, 1),
+  describe("Smoking Status - Current Smoker", clin$smoking_status, 2),
+  describe("Smoking Status - Former Smoker",  clin$smoking_status, 1),
+  describe("Smoking Status - Never Smoker",   clin$smoking_status, 0)
+)
+figs16a[, c("Variable", "Value", "n")]
+```
+
+### Figure S16B
+
+Concentrations before transformation.
+
+```{r figs16b}
+figs16b <- bind_rows(lapply(c("C3L", "Ba", "Bb", "C4a", "C3a", "FactorI", "FactorH", "C5a", "SC5b-9"), function(p) {
+  x <- comp[[p]]
+  data.frame(Complement = p, n = sum(!is.na(x)),
+             Mean = mean(x), SD = sd(x), Min = min(x), Max = max(x), Delta = max(x) - min(x))
+}))
+figs16b %>% mutate(across(c(Mean, SD, Min, Max, Delta), ~ round(.x, 2)))
+```
+
+## Elastic net {.tabset}
+
+### Method
+
+Each model predicts a good outcome from the clinical covariates. The baseline model ("Glucose Only") has no complement. Each of the other nine adds one complement protein.
+
+For each alpha, lambda is chosen by five fold cross validation. The alpha with the highest AUC is kept. Ties go to the smaller alpha.
+
+Accuracy, AUC, sensitivity, and specificity are apparent values, calculated on the patients used to fit the model. Nested cross validation below gives the corrected AUC.
+
+```{r fit-functions}
+# one elastic net at a given alpha, scored on the same patients
+fit_en <- function(y, X, alpha) {
+  set.seed(CFG$seed)
+  Xm <- model.matrix(~ ., data = X)[, -1]
+  yn <- as.numeric(y == "Good")
+  cv <- cv.glmnet(Xm, yn, family = "binomial", alpha = alpha,
+                  standardize = TRUE, nfolds = CFG$n_folds)
+
+  prob <- as.numeric(predict(cv, newx = Xm, s = "lambda.min", type = "response"))
+  good <- prob > 0.5
+  beta <- as.matrix(coef(cv, s = "lambda.min"))[-1, 1]
+  names(beta) <- gsub("`", "", names(beta))
+
+  list(alpha       = alpha,
+       coef        = beta,
+       AUC         = as.numeric(roc(yn, prob, quiet = TRUE)$auc),
+       Accuracy    = mean(good == (yn == 1)),
+       Sensitivity = sum(good & yn == 1) / sum(yn == 1),
+       Specificity = sum(!good & yn == 0) / sum(yn == 0),
+       PPV         = sum(good & yn == 1) / sum(good),
+       NPV         = sum(!good & yn == 0) / sum(!good))
+}
+
+# keep the alpha with the highest AUC
+select_alpha <- function(y, X) {
+  fits <- lapply(CFG$alpha_grid, function(a) fit_en(y, X, a))
+  auc  <- sapply(fits, function(f) f$AUC)
+  fits[[which.max(round(auc, 6))]]
+}
+```
+
+### Fit
+
+```{r fit}
+model_names <- c("Glucose Only", sort(names(transform_by)))
+
+models <- list()
+for (oc in names(outcomes)) {
+  use <- !is.na(outcomes[[oc]])
+  for (m in model_names) {
+    X <- covariates
+    if (m != "Glucose Only") X[[m]] <- transform_by[[m]](comp[[m]])
+    models[[paste(oc, m)]] <- c(list(outcome = oc, model = m, n = sum(use)),
+                                select_alpha(outcomes[[oc]][use], X[use, ]))
+  }
+}
+```
+
+### Coefficients
+
+Percent change in the odds of a good outcome per one unit of the predictor. Blank = not retained by the model.
+
+```{r coefficients}
+pct_change <- function(beta) ifelse(beta == 0, NA, (exp(beta) - 1) * 100)
+
+coef_tab <- bind_rows(lapply(models, function(m) {
+  pct <- pct_change(m$coef)
+  data.frame(outcome = m$outcome, model = m$model, n = m$n, alpha = m$alpha,
+             Complement = if (m$model == "Glucose Only") NA else pct[[m$model]],
+             as.list(pct[clinical_terms]), check.names = FALSE)
+}))
+coef_tab %>% mutate(across(where(is.numeric), ~ round(.x, 2)))
+```
+
+### Performance
+
+```{r performance}
+perf_tab <- bind_rows(lapply(models, function(m) {
+  data.frame(m[c("outcome", "model", "n", "alpha", "Accuracy", "AUC",
+                 "Sensitivity", "Specificity", "PPV", "NPV")])
+}))
+perf_tab %>% mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+## Figures {.tabset}
+
+### Figure 7C
+
+No point is drawn when the model did not retain the complement protein.
+
+```{r fig7c, fig.width=8.5, fig.height=4}
+panels <- c(POC_Glucose = "Glucose", Complement = "Complement", Age_at_stroke = "Age At Stroke",
+            Pre_ASPECTS = "Pre-ASPECTS", NIHSS_admitSevere = "NIHSS")
+outcome_colors <- c(mRS_discharge = "#5EBA9A", Post_ASPECTS = "#F2BD44")
+
+fig7c_data <- coef_tab %>%
+  select(outcome, model, all_of(names(panels))) %>%
+  pivot_longer(all_of(names(panels)), names_to = "predictor", values_to = "pct") %>%
+  filter(!is.na(pct)) %>%
+  mutate(predictor = factor(panels[predictor], levels = panels),
+         model     = factor(model, levels = rev(model_names)))
+
+fig7c <- ggplot(fig7c_data, aes(x = pct, y = model, color = outcome)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "gray50") +
+  geom_segment(aes(x = 0, xend = pct, yend = model), alpha = 0.7, linewidth = 1) +
+  geom_point(size = 3) +
+  scale_color_manual(values = outcome_colors) +
+  facet_wrap(~ predictor, ncol = 5, scales = "free_x") +
+  theme_minimal(base_size = CFG$base_size) +
+  theme(panel.grid.minor = element_blank(),
+        panel.border     = element_rect(color = "black", fill = NA, linewidth = 0.5),
+        strip.background = element_rect(fill = "gray90"),
+        strip.text       = element_text(face = "bold")) +
+  labs(title = "Effect of Covariates on Stroke Outcomes",
+       x = "Percent Change in Odds of Good Outcome", y = "Complement")
+fig7c
+```
+
+### Figure S16C
+
+Baseline model and each model that retained its complement protein. A model that did not retain it equals the baseline.
+
+```{r figs16c, fig.width=8.5, fig.height=3}
+retained <- coef_tab$model == "Glucose Only" | !is.na(coef_tab$Complement)
+
+plot_performance <- function(outcome_name) {
+  d <- perf_tab[retained & perf_tab$outcome == outcome_name, ] %>%
+    pivot_longer(c(Accuracy, AUC, Sensitivity, Specificity), names_to = "metric", values_to = "value")
+
+  ggplot(d, aes(x = model, y = value, fill = metric)) +
+    geom_bar(stat = "identity", position = position_dodge(), color = "black", linewidth = 0.2) +
+    scale_fill_simpsons() +
+    scale_y_continuous(limits = c(0, 1)) +
+    coord_flip() +
+    theme_minimal(base_size = CFG$base_size) +
+    theme(panel.border     = element_rect(color = "black", fill = NA, linewidth = 0.5),
+          panel.grid.minor = element_blank(),
+          axis.title       = element_text(face = "bold"),
+          plot.title       = element_text(face = "bold", hjust = 0.5)) +
+    labs(title = paste("Model Performance Metrics -", outcome_name),
+         x = "Complement", y = "Value", fill = "Metric")
+}
+
+figs16c <- plot_performance("mRS_discharge") | plot_performance("Post_ASPECTS")
+figs16c
+```
+
+## Nested cross validation {.tabset}
+
+### Method
+
+Five folds. Four train the model, including the choice of alpha and lambda. The fifth is used only for scoring. Repeated 20 times, AUC averaged.
+
+```{r nested-function}
+nested_auc <- function(y, X) {
+  Xm <- model.matrix(~ ., data = X)[, -1]
+  yn <- as.numeric(y == "Good")
+  auc <- numeric(CFG$nested_repeats)
+
+  for (r in seq_len(CFG$nested_repeats)) {
+    set.seed(CFG$nested_seed + r)
+    fold <- sample(rep(seq_len(CFG$n_folds), length.out = length(yn)))
+    held_out <- rep(NA_real_, length(yn))
+
+    for (k in seq_len(CFG$n_folds)) {
+      train <- fold != k
+
+      # alpha and lambda from the training folds only
+      best <- NULL
+      best_auc <- -Inf
+      for (a in CFG$alpha_grid) {
+        cv <- cv.glmnet(Xm[train, ], yn[train], family = "binomial", alpha = a,
+                        standardize = TRUE, nfolds = CFG$n_folds)
+        prob  <- as.numeric(predict(cv, newx = Xm[train, ], s = "lambda.min", type = "response"))
+        auc_a <- round(as.numeric(roc(yn[train], prob, quiet = TRUE)$auc), 6)
+        if (auc_a > best_auc) { best <- cv; best_auc <- auc_a }
+      }
+
+      # score the held out fold
+      held_out[!train] <- predict(best, newx = Xm[!train, , drop = FALSE],
+                                  s = "lambda.min", type = "response")
+    }
+    auc[r] <- as.numeric(roc(yn, held_out, quiet = TRUE)$auc)
+  }
+  mean(auc)
+}
+```
+
+### Results
+
+```{r nested-run}
+nested_file <- file.path(CFG$out_dir, "nested_cv_auc.rds")
+
+if (CFG$redo_nested == 1 || !file.exists(nested_file)) {
+  nested_tab <- bind_rows(lapply(models, function(m) {
+    X <- covariates
+    if (m$model != "Glucose Only") X[[m$model]] <- transform_by[[m$model]](comp[[m$model]])
+    use <- !is.na(outcomes[[m$outcome]])
+    data.frame(outcome = m$outcome, model = m$model, n = sum(use), apparent_AUC = m$AUC,
+               nested_AUC = nested_auc(outcomes[[m$outcome]][use], X[use, ]))
+  }))
+  saveRDS(nested_tab, nested_file)
+} else {
+  nested_tab <- readRDS(nested_file)
+}
+
+nested_tab %>% mutate(across(where(is.numeric), ~ round(.x, 3)))
+
+nested_tab %>%
+  group_by(outcome) %>%
+  summarise(apparent_AUC = paste(round(range(apparent_AUC), 2), collapse = " to "),
+            nested_AUC   = paste(round(range(nested_AUC), 2),   collapse = " to "))
+```
+
+## Table S2
+
+Remaining clinical covariates from the same 20 models, as percent change in the odds of a good outcome. Blank = not retained.
+
+```{r table-s2}
+# model term = column header in Table S2
+s2_key <- c(SexM = "Sex-M", BMI = "BMI", HTN1 = "HTN", HLD1 = "HLD", DMII1 = "DMII",
+            Previous_Stroke1 = "Previous Stroke", A_fib1 = "A_fib",
+            Depression.Anxiety1 = "Depression/Anxiety", A1c = "A1c", tPA_TNK1 = "tPA_TNK",
+            RL_MCA01 = "L_MCA", RL_MCA10 = "R_MCA")
+
+# row order in the manuscript
+s2_order <- c("Glucose Only", "C3L", "Ba", "Bb", "C3a", "C4a", "FactorI", "FactorH", "C5a", "SC5b-9")
+
+stopifnot(names(s2_key) %in% names(coef_tab), setequal(s2_order, model_names))
+
+s2_values <- coef_tab %>%
+  arrange(match(model, s2_order), match(outcome, names(outcomes))) %>%
+  select(Outcome = outcome, Complement = model, all_of(names(s2_key)))
+names(s2_values)[-(1:2)] <- s2_key
+
+table_s2 <- s2_values %>%
+  mutate(across(all_of(unname(s2_key)), ~ ifelse(is.na(.x), "", sprintf("%.2f", .x))))
+table_s2
+```
+
+## PDF panels {.tabset}
+
+Tables drawn as panels for the figures.
+
+```{r panel-functions}
+# data frame as a table panel
+draw_table <- function(tab, title, size = 3.2) {
+  tab[] <- lapply(tab, as.character)
+  w  <- pmax(nchar(names(tab)), sapply(tab, function(x) max(nchar(x)))) + 4
+  xm <- cumsum(w) - w / 2
+  nr <- nrow(tab)
+  body <- data.frame(x = rep(xm, each = nr), y = rep(-seq_len(nr), ncol(tab)), label = unlist(tab, use.names = FALSE))
+  head <- data.frame(x = xm, y = 0, label = names(tab))
+
+  ggplot() +
+    geom_text(data = head, aes(x, y, label = label), fontface = "bold", size = size) +
+    geom_text(data = body, aes(x, y, label = label), size = size) +
+    geom_hline(yintercept = c(0.6, -0.5, -(nr + 0.5)), linewidth = 0.4) +
+    scale_x_continuous(limits = c(0, sum(w)), expand = c(0, 0)) +
+    scale_y_continuous(limits = c(-(nr + 0.7), 0.8), expand = c(0, 0)) +
+    labs(title = title) +
+    theme_void(base_size = CFG$base_size) +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5, margin = margin(b = 6)),
+          plot.margin = margin(8, 8, 8, 8))
+}
+
+# row labels for the cohort panels
+cohort_label <- function(tab) {
+  data.frame(Variable = ifelse(!is.na(tab$Count), paste0(tab$Variable, ", n (%)"),
+                        ifelse(tab$n < nrow(clin), sprintf("%s (n = %d)", tab$Variable, tab$n), tab$Variable)),
+             Value = tab$Value)
+}
+```
+
+### Tables
+
+```{r panel-tables, fig.width=8.5, fig.height=4.5}
+p_fig7b <- draw_table(cohort_label(fig7b), sprintf("Patient Demographics and Characteristics (n = %d)", nrow(clin)))
+p_fig7b
+
+p_figs16a <- draw_table(cohort_label(figs16a), "Extended Patient Characteristics")
+p_figs16a
+
+s16b_show <- data.frame(
+  `Complement protein` = figs16b$Complement,
+  `Mean ± SD` = sprintf("%.2f ± %.2f", figs16b$Mean, figs16b$SD),
+  Min = sprintf("%.2f", figs16b$Min), Max = sprintf("%.2f", figs16b$Max),
+  `Max - Min` = sprintf("%.2f", figs16b$Delta), check.names = FALSE)
+p_figs16b <- draw_table(s16b_show, "Complement Protein Concentrations", size = 2.8)
+p_figs16b
+```
+
+```{r panel-table-s2, fig.width=11, fig.height=6}
+p_table_s2 <- draw_table(table_s2, "Table S2. Clinical Predictors of Outcome Identified by Elastic Net Regression", size = 2.6)
+p_table_s2
+```
+
+### Export
+
+```{r panel-export}
+panel_dir <- file.path(CFG$out_dir, "panels")
+panels_out <- list(
+  Fig7B    = list(plot = p_fig7b,    width = 6,   height = 4.2),
+  Fig7C    = list(plot = fig7c,      width = 8.5, height = 4),
+  FigS16A  = list(plot = p_figs16a,  width = 6,   height = 4.5),
+  FigS16B  = list(plot = p_figs16b,  width = 8,   height = 3.4),
+  FigS16C  = list(plot = figs16c,    width = 8.5, height = 3),
+  Table_S2 = list(plot = p_table_s2, width = 11,  height = 6)
+)
+for (nm in names(panels_out)) {
+  ggsave(file.path(panel_dir, paste0(nm, ".pdf")), panels_out[[nm]]$plot,
+         width = panels_out[[nm]]$width, height = panels_out[[nm]]$height, useDingbats = FALSE)
+}
+
+# all panels in one file
+pdf(file.path(CFG$out_dir, "elastic_net_panels.pdf"), width = 11, height = 8.5, useDingbats = FALSE)
+print((p_fig7b / fig7c) + plot_layout(heights = c(1.1, 1)) + plot_annotation(title = "Figure 7B and 7C"))
+print(((p_figs16a | p_figs16b) + plot_layout(widths = c(1, 1.35))) / figs16c + plot_layout(heights = c(1.5, 1)) + plot_annotation(title = "fig. S16A, S16B and S16C"))
+print(p_table_s2)
+invisible(dev.off())
+
+list.files(CFG$out_dir, recursive = TRUE)
+```
+
+## Index and export
+
+```{r index}
+wb_file <- "out/elastic_net_results.xlsx"
+index <- data.frame(
+  Sheet = c("Outcome_counts", "Fig7B", "FigS16A", "FigS16B", "Table_S2", "coefficients", "performance",
+            "nested_cv", "transformations"),
+  Manuscript_item = c("Legends and Results text", "Fig. 7B", "fig. S16A", "fig. S16B", "Table S2", "Fig. 7C",
+                      "fig. S16C", "Results text", "Supplementary Methods"),
+  Description = c(
+    "Number of patients and good and poor outcomes in the models for each outcome",
+    "Patient demographics and characteristics",
+    "Extended patient characteristics",
+    "Complement protein concentrations",
+    "Percent change in odds of a good outcome for the clinical covariates not shown in Fig. 7C",
+    "All model coefficients as percent change in odds. Source of Fig. 7C",
+    "Apparent performance of each model. Source of fig. S16C",
+    "Apparent and nested cross validated AUC for each model",
+    "Transformation applied to each variable before modeling"),
+  Panel_file = c("", "out/panels/Fig7B.pdf", "out/panels/FigS16A.pdf", "out/panels/FigS16B.pdf",
+                 "out/panels/Table_S2.pdf", "out/panels/Fig7C.pdf", "out/panels/FigS16C.pdf", "", "")
+)
+index$Workbook <- wb_file
+index
+```
+
+```{r tables}
+sheets <- list(Index = index, Outcome_counts = outcome_counts, Fig7B = fig7b, FigS16A = figs16a, FigS16B = figs16b,
+               Table_S2 = table_s2, coefficients = coef_tab, performance = perf_tab,
+               nested_cv = nested_tab, transformations = transform_tab)
+
+wb <- createWorkbook()
+for (nm in names(sheets)) {
+  addWorksheet(wb, nm)
+  writeData(wb, nm, sheets[[nm]])
+}
+saveWorkbook(wb, file.path(CFG$out_dir, "elastic_net_results.xlsx"), overwrite = TRUE)
+```
+
+## Session
+
+```{r session}
+sessionInfo()
+```
