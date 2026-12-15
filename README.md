@@ -29,6 +29,8 @@ The first run takes about 10 minutes because of the nested cross validation. Lat
 | `out/elastic_net_panels.pdf` | All panels in one file |
 | `out/panels/` | The same panels, one PDF each |
 
+The outputs of the final run are included: `out/` and the knitted report `complement_elastic_net.html`.
+
 ## Method
 
 Each model predicts a good outcome (mRS at discharge of 3 or less, or post ASPECTS above 5) from the clinical covariates. The baseline model has no complement. Each of the other nine adds one complement protein. For each alpha from 0 to 1, lambda is chosen by five fold cross validation, and the alpha with the highest AUC is kept. Reported accuracy, AUC, sensitivity, and specificity are apparent values. Nested cross validation (five folds, 20 repeats) gives the corrected AUC.

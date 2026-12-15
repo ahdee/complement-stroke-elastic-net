@@ -1,7 +1,5 @@
 data/
-out/
 reference/
 archive/
-*.html
 .Rhistory
 .DS_Store
