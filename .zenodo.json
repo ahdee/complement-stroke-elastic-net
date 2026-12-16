@@ -1,0 +1,26 @@
+{
+  "title": "Elastic net analysis of complement and stroke outcome",
+  "description": "R code for the elastic net analysis of pre thrombectomy plasma complement and stroke outcome (n = 66). One script reads the raw data and writes every table and figure panel from this analysis. Outputs of the final run are included. Patient data are not included and are available from the authors on request.",
+  "upload_type": "software",
+  "license": "MIT",
+  "access_right": "open",
+  "creators": [
+    {
+      "name": "Lee, Alex G.",
+      "affiliation": "University of California, San Francisco",
+      "orcid": "0000-0003-0107-5920"
+    },
+    {
+      "name": "Chen, Hansen",
+      "affiliation": "Stanford University",
+      "orcid": "0000-0001-9506-6894"
+    }
+  ],
+  "keywords": [
+    "elastic net",
+    "complement",
+    "ischemic stroke",
+    "thrombectomy",
+    "R"
+  ]
+}
