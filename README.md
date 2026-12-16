@@ -2,7 +2,7 @@
 
 R code for the elastic net analysis of pre thrombectomy plasma complement and stroke outcome (n = 66).
 
-all in one, `complement_elastic_net.Rmd`, inputraw data and will output every table and figure panel from this analysis: Fig. 7B, Fig. 7C, fig. S16A to C, Table S2, and the nested cross validated AUC. Note fig # may change during publication. 
+all in one, `complement_elastic_net.Rmd`, inputs raw data and will output every table and figure panel from this analysis: Fig. 7B, Fig. 7C, fig. S16A to C, Table S2, and the nested cross validated AUC. Note fig # may change during publication. 
 
 ## Inputs
 
